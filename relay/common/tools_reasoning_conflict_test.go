@@ -12,16 +12,53 @@ import (
 
 const chatToolsEffortBody = `{"model":"gpt-6-luna","reasoning_effort":"medium","messages":[{"role":"user","content":"list files"}],"tools":[{"type":"function","function":{"name":"ls","parameters":{"type":"object"}}}],"tool_choice":"auto"}`
 
-func TestResolveToolsReasoningConflictDefaultStripsEffort(t *testing.T) {
+const chatToolsNoEffortBody = `{"model":"gpt-6-luna","messages":[{"role":"user","content":"list files"}],"tools":[{"type":"function","function":{"name":"ls","parameters":{"type":"object"}}}]}`
+
+func TestResolveToolsReasoningConflictDefaultSetsNone(t *testing.T) {
 	out, result, err := ResolveToolsReasoningConflict([]byte(chatToolsEffortBody), dto.ChannelOtherSettings{}, "gpt-6-luna")
 	require.NoError(t, err)
 	require.True(t, result.Changed)
-	assert.Equal(t, dto.ToolsReasoningConflictStripEffort, result.Policy)
+	assert.Equal(t, dto.ToolsReasoningConflictSetNone, result.Policy)
+	assert.Equal(t, "none", result.Effort)
 
-	assert.False(t, ojson.GetBytes(out, "reasoning_effort").Exists(), "the effort must be gone")
+	assert.Equal(t, "none", ojson.GetBytes(out, "reasoning_effort").String(), "the effort must become an explicit none")
 	assert.True(t, ojson.GetBytes(out, "tools").IsArray(), "tools must survive: the client asked for a function call")
-	// Everything else is byte-identical, including key order.
-	assert.True(t, strings.HasPrefix(string(out), `{"model":"gpt-6-luna","messages":`), "unexpected body: %s", out)
+	// A single-member in-place replacement keeps every other byte and the order.
+	assert.Equal(t, strings.Replace(chatToolsEffortBody, `"reasoning_effort":"medium"`, `"reasoning_effort":"none"`, 1), string(out))
+}
+
+// #29: the upstream treats a missing reasoning_effort as the model default, so
+// a request that never carried the member hits the same 400. The fix has to
+// cover that shape too, not only the one where the client sent an effort.
+func TestResolveToolsReasoningConflictFillsMissingEffort(t *testing.T) {
+	out, result, err := ResolveToolsReasoningConflict([]byte(chatToolsNoEffortBody), dto.ChannelOtherSettings{}, "gpt-6-luna")
+	require.NoError(t, err)
+	require.True(t, result.Changed, "a body with tools and no effort still conflicts upstream")
+	assert.Equal(t, dto.ToolsReasoningConflictSetNone, result.Policy)
+	assert.Equal(t, "none", ojson.GetBytes(out, "reasoning_effort").String())
+	assert.True(t, ojson.GetBytes(out, "tools").IsArray())
+}
+
+func TestResolveToolsReasoningConflictNoneIsNoOp(t *testing.T) {
+	body := strings.Replace(chatToolsEffortBody, `"reasoning_effort":"medium"`, `"reasoning_effort":"none"`, 1)
+	out, result, err := ResolveToolsReasoningConflict([]byte(body), dto.ChannelOtherSettings{}, "gpt-6-luna")
+	require.NoError(t, err)
+	assert.False(t, result.Changed, "an explicit none is already legal")
+	assert.Equal(t, "none", result.Effort)
+	assert.Equal(t, body, string(out))
+}
+
+// The legacy policy is kept for channels that saved it explicitly, but it must
+// not be the default: dropping the member leaves the upstream default effort in
+// place, which is exactly the bug #29 reported.
+func TestResolveToolsReasoningConflictLegacyStripEffort(t *testing.T) {
+	settings := dto.ChannelOtherSettings{ToolsReasoningConflictPolicy: dto.ToolsReasoningConflictStripEffort}
+	out, result, err := ResolveToolsReasoningConflict([]byte(chatToolsEffortBody), settings, "gpt-6-luna")
+	require.NoError(t, err)
+	require.True(t, result.Changed)
+	assert.False(t, ojson.GetBytes(out, "reasoning_effort").Exists())
+	assert.True(t, ojson.GetBytes(out, "tools").IsArray())
+	assert.Empty(t, result.Effort)
 }
 
 func TestResolveToolsReasoningConflictStripTools(t *testing.T) {
@@ -34,6 +71,7 @@ func TestResolveToolsReasoningConflictStripTools(t *testing.T) {
 		assert.False(t, ojson.GetBytes(out, member).Exists(), "%s must be gone", member)
 	}
 	assert.Equal(t, "medium", ojson.GetBytes(out, "reasoning_effort").String())
+	assert.Equal(t, "medium", result.Effort)
 }
 
 func TestResolveToolsReasoningConflictPassthrough(t *testing.T) {
@@ -51,11 +89,6 @@ func TestResolveToolsReasoningConflictLeavesLegalCombinations(t *testing.T) {
 		model string
 	}{
 		{
-			name:  "effort none is the documented opt-out",
-			body:  `{"model":"gpt-6-luna","reasoning_effort":"none","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"ls"}}]}`,
-			model: "gpt-6-luna",
-		},
-		{
 			name:  "no tools",
 			body:  `{"model":"gpt-6-luna","reasoning_effort":"medium","messages":[{"role":"user","content":"x"}]}`,
 			model: "gpt-6-luna",
@@ -63,11 +96,6 @@ func TestResolveToolsReasoningConflictLeavesLegalCombinations(t *testing.T) {
 		{
 			name:  "empty tools array",
 			body:  `{"model":"gpt-6-luna","reasoning_effort":"medium","messages":[{"role":"user","content":"x"}],"tools":[]}`,
-			model: "gpt-6-luna",
-		},
-		{
-			name:  "no effort",
-			body:  `{"model":"gpt-6-luna","messages":[{"role":"user","content":"x"}],"tools":[{"type":"function","function":{"name":"ls"}}]}`,
 			model: "gpt-6-luna",
 		},
 		{
@@ -113,9 +141,12 @@ func TestResolveToolsReasoningConflictKeepsUnknownBytes(t *testing.T) {
 	out, result, err := ResolveToolsReasoningConflict([]byte(body), dto.ChannelOtherSettings{}, "gpt-6-luna")
 	require.NoError(t, err)
 	require.True(t, result.Changed)
+	assert.Equal(t, "none", ojson.GetBytes(out, "reasoning_effort").String())
 	assert.Equal(t, float64(7), ojson.GetBytes(out, "seed").Float())
 	assert.Equal(t, `{"a":[1,2]}`, ojson.GetBytes(out, "x_custom").String())
 	assert.True(t, ojson.GetBytes(out, "stream").Bool())
+	// Member order is preserved: reasoning_effort stays where it was.
+	assert.True(t, strings.Index(string(out), `"reasoning_effort"`) < strings.Index(string(out), `"seed"`), string(out))
 }
 
 func TestInvalidToolsReasoningConflictPolicy(t *testing.T) {
@@ -127,6 +158,6 @@ func TestInvalidToolsReasoningConflictPolicy(t *testing.T) {
 	assert.Contains(t, err.Error(), "tools_reasoning_conflict_policy")
 
 	// An unknown stored value must not silently disable the fix.
-	assert.Equal(t, dto.ToolsReasoningConflictStripEffort,
+	assert.Equal(t, dto.ToolsReasoningConflictSetNone,
 		(&dto.ChannelOtherSettings{ToolsReasoningConflictPolicy: "bogus"}).ToolsReasoningConflictPolicyOrDefault())
 }

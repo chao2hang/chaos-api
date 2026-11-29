@@ -130,8 +130,8 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
-		if conflict.Changed && conflict.Policy == dto.ToolsReasoningConflictStripEffort {
-			info.SetReasoningEffort("")
+		if conflict.Changed {
+			info.SetReasoningEffort(conflict.Effort)
 		}
 		if newAPIError = requestplugin.Egress(c, info, jsonData); newAPIError != nil {
 			return newAPIError

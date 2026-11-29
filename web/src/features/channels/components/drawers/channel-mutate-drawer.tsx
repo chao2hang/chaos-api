@@ -3116,9 +3116,11 @@ export function ChannelMutateDrawer({
     )
 
   // A reasoning model on /v1/chat/completions rejects function tools combined
-  // with a non-none reasoning_effort. Default drops the effort because a client
-  // that sent tools wants a function call this turn.
+  // with a non-none reasoning_effort. An absent effort still reasons at the
+  // model default, so the default policy writes an explicit "none"; dropping
+  // the field does not clear the conflict.
   const toolsReasoningConflictOptions = [
+    { value: 'set_reasoning_effort_none', label: t('Set reasoning_effort to none') },
     { value: 'strip_reasoning_effort', label: t('Drop reasoning_effort') },
     { value: 'strip_tools', label: t('Drop tools') },
     { value: 'passthrough', label: t('Pass through unchanged') },
@@ -3134,7 +3136,7 @@ export function ChannelMutateDrawer({
             <Select
               disabled={sensitiveLocked || isSubmitting}
               items={toolsReasoningConflictOptions}
-              value={field.value ?? 'strip_reasoning_effort'}
+              value={field.value ?? 'set_reasoning_effort_none'}
               onValueChange={(value) => {
                 if (value !== null) field.onChange(value)
               }}
@@ -3156,7 +3158,7 @@ export function ChannelMutateDrawer({
             </Select>
             <FormDescription>
               {t(
-                'gpt-6 reasoning models reject function tools together with reasoning_effort on chat/completions. Dropping the effort keeps the tool call working.'
+                'gpt-6 reasoning models reject function tools together with reasoning_effort on chat/completions. An absent effort still reasons at the model default, so the gateway writes an explicit none.'
               )}
             </FormDescription>
           </FormItem>

@@ -29,13 +29,20 @@ type ToolsReasoningConflictResult struct {
 	Changed bool
 	// Policy is the effective policy that was applied.
 	Policy string
+	// Effort is the reasoning_effort the outbound body now carries. Empty means
+	// the member is absent. Callers set it on RelayInfo so logging and billing
+	// see the same value the upstream receives.
+	Effort string
 }
 
 // ResolveToolsReasoningConflict rewrites a chat/completions body that carries
-// both function tools and a non-none reasoning_effort for a reasoning model.
-// The upstream rejects that combination with a 400 on the chat surface; the
-// gateway either drops the effort (tools win, because the client asked for a
-// function call this turn) or drops the tools, per channel policy.
+// function tools for a reasoning model the upstream refuses to combine with
+// reasoning.
+//
+// The upstream rejects tools plus a non-none reasoning_effort with a hard 400,
+// and treats a *missing* reasoning_effort as the model default rather than as
+// "off" - so deleting the member is not a fix. The default policy writes an
+// explicit "none", which is the only value that clears the reasoning mode.
 //
 // Only the members that change are touched, so the client's key order and all
 // other bytes survive. A body without the conflict is returned unchanged and
@@ -49,18 +56,9 @@ func ResolveToolsReasoningConflict(jsonData []byte, settings dto.ChannelOtherSet
 		return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
 	}
 
-	effort := ojson.GetBytes(jsonData, "reasoning_effort")
-	if !effort.Exists() {
-		return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
-	}
-	// "none" is an explicit opt-out of reasoning, so the combination is legal.
-	if raw := strings.ToLower(strings.TrimSpace(effort.String())); raw == "" || raw == "none" {
-		return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
-	}
-
 	tools := ojson.GetBytes(jsonData, "tools")
 	if !tools.Exists() || !tools.IsArray() || len(tools.Array()) == 0 {
-		return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
+		return jsonData, ToolsReasoningConflictResult{Policy: policy, Effort: currentEffort(jsonData)}, nil
 	}
 
 	matched := false
@@ -71,11 +69,12 @@ func ResolveToolsReasoningConflict(jsonData []byte, settings dto.ChannelOtherSet
 		}
 	}
 	if !matched {
-		return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
+		return jsonData, ToolsReasoningConflictResult{Policy: policy, Effort: currentEffort(jsonData)}, nil
 	}
 
 	doc := ojson.NewDoc(jsonData)
-	if policy == dto.ToolsReasoningConflictStripTools {
+	switch policy {
+	case dto.ToolsReasoningConflictStripTools:
 		if err := DeleteJSONMember(doc, "tools"); err != nil {
 			return nil, ToolsReasoningConflictResult{}, err
 		}
@@ -87,10 +86,49 @@ func ResolveToolsReasoningConflict(jsonData []byte, settings dto.ChannelOtherSet
 		if err := DeleteJSONMember(doc, "parallel_tool_calls"); err != nil {
 			return nil, ToolsReasoningConflictResult{}, err
 		}
-	} else {
+		return doc.Bytes(), ToolsReasoningConflictResult{Changed: true, Policy: policy, Effort: currentEffort(jsonData)}, nil
+	case dto.ToolsReasoningConflictStripEffort:
+		// Legacy. Dropping the member leaves the upstream default effort in
+		// place, so this only helps an upstream that really means "absent = off".
+		if !hasReasoningEffort(jsonData) {
+			return jsonData, ToolsReasoningConflictResult{Policy: policy}, nil
+		}
 		if err := DeleteJSONMember(doc, "reasoning_effort"); err != nil {
 			return nil, ToolsReasoningConflictResult{}, err
 		}
+		return doc.Bytes(), ToolsReasoningConflictResult{Changed: true, Policy: policy}, nil
+	default:
+		// Already "none": the request is legal, leave the bytes alone.
+		if isNoneEffort(jsonData) {
+			return jsonData, ToolsReasoningConflictResult{Policy: policy, Effort: "none"}, nil
+		}
+		if err := SetJSONMember(doc, "", "reasoning_effort", "none"); err != nil {
+			return nil, ToolsReasoningConflictResult{}, err
+		}
+		return doc.Bytes(), ToolsReasoningConflictResult{Changed: true, Policy: policy, Effort: "none"}, nil
 	}
-	return doc.Bytes(), ToolsReasoningConflictResult{Changed: true, Policy: policy}, nil
+}
+
+// hasReasoningEffort reports whether the body carries a reasoning_effort member,
+// whatever its value.
+func hasReasoningEffort(jsonData []byte) bool {
+	return ojson.GetBytes(jsonData, "reasoning_effort").Exists()
+}
+
+// isNoneEffort reports whether the body explicitly disables reasoning.
+func isNoneEffort(jsonData []byte) bool {
+	effort := ojson.GetBytes(jsonData, "reasoning_effort")
+	if !effort.Exists() {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(effort.String()), "none")
+}
+
+// currentEffort returns the normalized reasoning_effort the body carries.
+func currentEffort(jsonData []byte) string {
+	effort := ojson.GetBytes(jsonData, "reasoning_effort")
+	if !effort.Exists() {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(effort.String()))
 }

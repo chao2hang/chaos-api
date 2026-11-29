@@ -215,7 +215,7 @@ describe('OpenAI-compatible request settings', () => {
       // The default policy is omitted from the stored JSON so untouched
       // channels keep an equivalent settings blob.
       const defaulted = transformFormDataToUpdatePayload(
-        { ...defaults, tools_reasoning_conflict_policy: 'strip_reasoning_effort' },
+        { ...defaults, tools_reasoning_conflict_policy: 'set_reasoning_effort_none' },
         channel.id
       )
       expect(
@@ -225,6 +225,16 @@ describe('OpenAI-compatible request settings', () => {
       expect(
         transformChannelToFormDefaults({ ...channel, settings: '{}' })
           .tools_reasoning_conflict_policy
+      ).toBe('set_reasoning_effort_none')
+
+      // The legacy policy must survive a round trip: a channel that saved it
+      // keeps being written back, because it is no longer the default.
+      const legacy = transformFormDataToUpdatePayload(
+        { ...defaults, tools_reasoning_conflict_policy: 'strip_reasoning_effort' },
+        channel.id
+      )
+      expect(
+        JSON.parse(legacy.settings ?? '{}').tools_reasoning_conflict_policy
       ).toBe('strip_reasoning_effort')
     }
   )

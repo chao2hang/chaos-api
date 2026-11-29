@@ -740,6 +740,7 @@ func TestChannelOtherSettingsValidateToolLossPolicy(t *testing.T) {
 func TestChannelOtherSettingsValidateToolsReasoningConflictPolicy(t *testing.T) {
 	require.NoError(t, (*ChannelOtherSettings)(nil).ValidateToolsReasoningConflictPolicy())
 	require.NoError(t, (&ChannelOtherSettings{}).ValidateToolsReasoningConflictPolicy())
+	require.NoError(t, (&ChannelOtherSettings{ToolsReasoningConflictPolicy: ToolsReasoningConflictSetNone}).ValidateToolsReasoningConflictPolicy())
 	require.NoError(t, (&ChannelOtherSettings{ToolsReasoningConflictPolicy: ToolsReasoningConflictStripEffort}).ValidateToolsReasoningConflictPolicy())
 	require.NoError(t, (&ChannelOtherSettings{ToolsReasoningConflictPolicy: "Strip_Tools"}).ValidateToolsReasoningConflictPolicy())
 	require.NoError(t, (&ChannelOtherSettings{ToolsReasoningConflictPolicy: "passthrough"}).ValidateToolsReasoningConflictPolicy())
@@ -750,8 +751,8 @@ func TestChannelOtherSettingsValidateToolsReasoningConflictPolicy(t *testing.T) 
 
 	// An unknown stored value falls back to the safe default instead of
 	// silently disabling the fix.
-	require.Equal(t, ToolsReasoningConflictStripEffort,
+	require.Equal(t, ToolsReasoningConflictSetNone,
 		(&ChannelOtherSettings{ToolsReasoningConflictPolicy: "bogus"}).ToolsReasoningConflictPolicyOrDefault())
-	require.Equal(t, ToolsReasoningConflictStripEffort,
+	require.Equal(t, ToolsReasoningConflictSetNone,
 		(*ChannelOtherSettings)(nil).ToolsReasoningConflictPolicyOrDefault())
 }

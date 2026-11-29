@@ -60,6 +60,7 @@ const reasoningReplayMode = z.enum([
 // How chat/completions resolves a body that carries both function tools and a
 // non-none reasoning_effort for a model that rejects the combination.
 const toolsReasoningConflictPolicy = z.enum([
+  'set_reasoning_effort_none',
   'strip_reasoning_effort',
   'strip_tools',
   'passthrough',
@@ -600,7 +601,7 @@ export function transformChannelToFormDefaults(
   let allowServiceTier = false
   let reasoningReplay: z.infer<typeof reasoningReplayMode> = 'auto'
   let toolsReasoningConflict: z.infer<typeof toolsReasoningConflictPolicy> =
-    'strip_reasoning_effort'
+    'set_reasoning_effort_none'
   let stripReasoningContent = false
   let stripPromptCacheOptions = false
   let disableStore = false
@@ -854,7 +855,7 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
   if (
     REASONING_REPLAY_TYPES.has(formData.type) &&
     formData.tools_reasoning_conflict_policy &&
-    formData.tools_reasoning_conflict_policy !== 'strip_reasoning_effort'
+    formData.tools_reasoning_conflict_policy !== 'set_reasoning_effort_none'
   ) {
     settingsObj.tools_reasoning_conflict_policy =
       formData.tools_reasoning_conflict_policy

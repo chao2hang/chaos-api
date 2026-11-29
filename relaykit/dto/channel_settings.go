@@ -178,7 +178,15 @@ func (s *ChannelOtherSettings) ValidateToolLossPolicy() error {
 
 // Tools/reasoning conflict policies for chat/completions.
 const (
+	// ToolsReasoningConflictSetNone writes reasoning_effort="none" and keeps
+	// tools. This is the only rewrite that satisfies the upstream: a reasoning
+	// model that receives no reasoning_effort at all still reasons at its
+	// default effort, so deleting the member does not escape the rule.
+	ToolsReasoningConflictSetNone = "set_reasoning_effort_none"
 	// ToolsReasoningConflictStripEffort drops reasoning_effort and keeps tools.
+	// Legacy: on the models this policy targets, an absent effort means the
+	// upstream default, so the conflict survives. Kept for channels that saved
+	// it explicitly; set_reasoning_effort_none is the working default.
 	ToolsReasoningConflictStripEffort = "strip_reasoning_effort"
 	// ToolsReasoningConflictStripTools drops tools and keeps reasoning_effort.
 	ToolsReasoningConflictStripTools = "strip_tools"
@@ -187,21 +195,24 @@ const (
 )
 
 // ToolsReasoningConflictPolicyOrDefault resolves the channel policy. An empty
-// value means strip_reasoning_effort: a client that sent tools wants a function
-// call this turn, and reasoning_effort has no effect once tools are present.
+// value means set_reasoning_effort_none: a client that sent tools wants a
+// function call this turn, and only an explicit "none" clears the reasoning
+// mode that rejects function tools.
 func (s *ChannelOtherSettings) ToolsReasoningConflictPolicyOrDefault() string {
 	if s == nil {
-		return ToolsReasoningConflictStripEffort
+		return ToolsReasoningConflictSetNone
 	}
 	switch policy := strings.ToLower(strings.TrimSpace(s.ToolsReasoningConflictPolicy)); policy {
-	case "", ToolsReasoningConflictStripEffort:
+	case "", ToolsReasoningConflictSetNone:
+		return ToolsReasoningConflictSetNone
+	case ToolsReasoningConflictStripEffort:
 		return ToolsReasoningConflictStripEffort
 	case ToolsReasoningConflictStripTools:
 		return ToolsReasoningConflictStripTools
 	case ToolsReasoningConflictPassthrough:
 		return ToolsReasoningConflictPassthrough
 	default:
-		return ToolsReasoningConflictStripEffort
+		return ToolsReasoningConflictSetNone
 	}
 }
 
@@ -211,7 +222,7 @@ func (s *ChannelOtherSettings) ValidateToolsReasoningConflictPolicy() error {
 		return nil
 	}
 	switch strings.ToLower(strings.TrimSpace(s.ToolsReasoningConflictPolicy)) {
-	case "", ToolsReasoningConflictStripEffort, ToolsReasoningConflictStripTools, ToolsReasoningConflictPassthrough:
+	case "", ToolsReasoningConflictSetNone, ToolsReasoningConflictStripEffort, ToolsReasoningConflictStripTools, ToolsReasoningConflictPassthrough:
 		return nil
 	default:
 		return fmt.Errorf("invalid tools_reasoning_conflict_policy: %s", s.ToolsReasoningConflictPolicy)

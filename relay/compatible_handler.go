@@ -191,9 +191,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		if conflict.Changed {
-			if conflict.Policy == dto.ToolsReasoningConflictStripEffort {
-				info.SetReasoningEffort("")
-			}
+			info.SetReasoningEffort(conflict.Effort)
 			logger.LogDebug(c, "tools/reasoning conflict resolved (channel #%d, model %s, policy %s)", info.ChannelId, info.UpstreamModelName, conflict.Policy)
 		}
 		_, replayReasoning = service.ReasoningReplayPolicyForChannel(info, service.ReasoningReplayModeChat)
