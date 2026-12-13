@@ -245,3 +245,63 @@ func TestReasoningReplayScopeUsesSelectedChannel(t *testing.T) {
 	assert.NotContains(t, key, "secret")
 	assert.NotContains(t, key, "session-a")
 }
+
+// DeepSeek Harness echoes the previous turn under the Anthropic spelling
+// `reasoning` instead of `reasoning_content`. api.deepseek.com reads only the
+// latter and answers 400 ("The reasoning_content in the thinking mode must be
+// passed back to the API") when it is absent, so the gateway has to translate.
+// The translation must happen with no cached turn at all — a cold cache is the
+// normal state for the first request of every process.
+func TestReplayChatReasoningBodyTranslatesClientReasoningField(t *testing.T) {
+	scope := ReasoningReplayScope{ChannelID: 2401, Credential: "translate-key"}
+	body := []byte(`{"model":"deepseek-flash","messages":[` +
+		`{"role":"user","content":"查一下"},` +
+		`{"role":"assistant","content":"","reasoning":"查重结果：重复","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},` +
+		`{"role":"user","content":"继续"}]}`)
+
+	out, changed := ReplayChatReasoningBody(81, "deepseek-flash", "chat", body, scope)
+	require.True(t, changed, "a client-sent legacy reasoning must be translated")
+
+	var got struct {
+		Messages []struct {
+			Reasoning        *string `json:"reasoning"`
+			ReasoningContent *string `json:"reasoning_content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, common.Unmarshal(out, &got))
+	require.NotNil(t, got.Messages[1].ReasoningContent, "upstream needs reasoning_content")
+	assert.Equal(t, "查重结果：重复", *got.Messages[1].ReasoningContent)
+
+	// The client's own field is left alone: translating must not rewrite what
+	// the caller sent, only add what the upstream reads.
+	require.NotNil(t, got.Messages[1].Reasoning)
+	assert.Equal(t, "查重结果：重复", *got.Messages[1].Reasoning)
+
+	// A non-assistant turn carrying the same field is untouched.
+	assert.Nil(t, got.Messages[0].ReasoningContent)
+}
+
+// An assistant turn that already carries reasoning_content must survive byte for
+// byte — the client's value is authoritative, never overwritten by a translation
+// or by cached state.
+func TestReplayChatReasoningBodyKeepsClientReasoningContent(t *testing.T) {
+	scope := ReasoningReplayScope{ChannelID: 2402, Credential: "keep-key"}
+	body := []byte(`{"model":"deepseek-flash","messages":[` +
+		`{"role":"assistant","content":"","reasoning_content":"client owns this","reasoning":"stale alias"}]}`)
+
+	out, changed := ReplayChatReasoningBody(82, "deepseek-flash", "chat", body, scope)
+	assert.False(t, changed, "an existing reasoning_content blocks any patch")
+	assert.Equal(t, string(body), string(out))
+}
+
+// Blank values are the same upstream failure as missing ones: `reasoning: ""`
+// must not block the translation of a cached turn, and an empty translated value
+// must not produce a `reasoning_content: ""` that the upstream rejects anyway.
+func TestReplayChatReasoningBodyIgnoresBlankFields(t *testing.T) {
+	scope := ReasoningReplayScope{ChannelID: 2403, Credential: "blank-key"}
+	body := []byte(`{"model":"deepseek-flash","messages":[{"role":"assistant","content":"a","reasoning":"   "}]}`)
+
+	out, changed := ReplayChatReasoningBody(83, "deepseek-flash", "chat", body, scope)
+	assert.False(t, changed)
+	assert.Equal(t, string(body), string(out))
+}

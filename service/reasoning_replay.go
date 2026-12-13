@@ -628,30 +628,56 @@ func ReplayChatReasoning(tokenID int, model, mode string, req *dto.GeneralOpenAI
 
 // ReplayChatReasoningBody patches only absent assistant reasoning fields in the
 // final wire JSON. Provider extensions and numeric values remain untouched.
+//
+// Two sources can satisfy the patch, and they are not interchangeable with the
+// cache-hit condition: a client that echoes the previous turn under the
+// Anthropic-style `reasoning` key already carries the text in the request, so it
+// needs no cached turn at all. Gating the whole function on a cache hit is what
+// let DeepSeek Harness requests through with `reasoning` set and
+// `reasoning_content` missing, which api.deepseek.com answers with
+// `The reasoning_content in the thinking mode must be passed back to the API`.
 func ReplayChatReasoningBody(tokenID int, model, mode string, body []byte, scope ReasoningReplayScope) ([]byte, bool) {
 	var request dto.GeneralOpenAIRequest
-	if common.Unmarshal(body, &request) != nil || !ReplayChatReasoning(tokenID, model, mode, &request, scope) {
+	if common.Unmarshal(body, &request) != nil {
 		return body, false
 	}
+	replayed := ReplayChatReasoning(tokenID, model, mode, &request, scope)
 	doc := ojson.NewDoc(body)
 	changed := false
 	for i, message := range request.Messages {
-		if message.Role != "assistant" || message.ReasoningContent == nil {
+		if message.Role != "assistant" {
 			continue
 		}
-		original := ojson.GetBytes(body, "messages."+strconv.Itoa(i)+".reasoning_content")
-		legacy := ojson.GetBytes(body, "messages."+strconv.Itoa(i)+".reasoning")
+		index := strconv.Itoa(i)
+		original := ojson.GetBytes(body, "messages."+index+".reasoning_content")
 		// An existing but blank field is the same upstream failure as a missing
 		// one, so only a non-blank value blocks the patch.
-		if strings.TrimSpace(original.String()) != "" || strings.TrimSpace(legacy.String()) != "" {
+		if strings.TrimSpace(original.String()) != "" {
 			continue
 		}
-		if doc.Set("messages."+strconv.Itoa(i)+".reasoning_content", *message.ReasoningContent) != nil {
+		var fill string
+		legacy := ojson.GetBytes(body, "messages."+index+".reasoning")
+		switch {
+		case strings.TrimSpace(legacy.Str) != "":
+			// The client used the Anthropic/DSH spelling. DeepSeek only reads
+			// `reasoning_content`, so copy the value across instead of treating
+			// the legacy key as "already passed back". Result.Str is the already
+			// decoded string; a non-string value leaves it empty and is skipped.
+			fill = legacy.Str
+		case replayed && message.ReasoningContent != nil && strings.TrimSpace(*message.ReasoningContent) != "":
+			fill = *message.ReasoningContent
+		default:
+			continue
+		}
+		if doc.Set("messages."+index+".reasoning_content", fill) != nil {
 			return body, false
 		}
 		changed = true
 	}
-	return doc.Bytes(), changed
+	if !changed {
+		return body, false
+	}
+	return doc.Bytes(), true
 }
 func IsCodexClient(userAgent string) bool {
 	ua := strings.ToLower(strings.TrimSpace(userAgent))

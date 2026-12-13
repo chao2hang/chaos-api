@@ -794,3 +794,153 @@ func TestTextHelperResolvesToolsReasoningConflictOnGpt6(t *testing.T) {
 		})
 	}
 }
+
+// DeepSeek Harness (and any Anthropic-shaped client) echoes the assistant turn
+// under `reasoning`, while api.deepseek.com reads only `reasoning_content` and
+// answers 400 "The reasoning_content in the thinking mode must be passed back to
+// the API" when it is missing. The gateway has to translate the field on the way
+// out — and it has to do so without a cached turn, since the client already sent
+// the text.
+func TestTextHelperTranslatesClientReasoningFieldForDeepSeek(t *testing.T) {
+	previousGinMode := gin.Mode()
+	gin.SetMode(gin.TestMode)
+	t.Cleanup(func() { gin.SetMode(previousGinMode) })
+
+	globalSettings := model_setting.GetGlobalSettings()
+	previousPassThrough := globalSettings.PassThroughRequestEnabled
+	previousPolicy := globalSettings.ChatCompletionsToResponsesPolicy
+	globalSettings.PassThroughRequestEnabled = false
+	globalSettings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{}
+	t.Cleanup(func() {
+		globalSettings.PassThroughRequestEnabled = previousPassThrough
+		globalSettings.ChatCompletionsToResponsesPolicy = previousPolicy
+	})
+	require.NoError(t, i18n.Init())
+
+	database := setupRelayChannelDB(t)
+	require.NoError(t, database.AutoMigrate(&model.User{}, &model.Token{}, &model.Log{}))
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	previousLogDB := model.LOG_DB
+	model.LOG_DB = database
+	t.Cleanup(func() {
+		common.RedisEnabled = previousRedis
+		model.LOG_DB = previousLogDB
+	})
+
+	const successBody = `{"id":"chatcmpl-1","object":"chat.completion","created":1,"model":"deepseek-flash","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+
+	cases := []struct {
+		name        string
+		request     string
+		wantStatus  int
+		wantContent string // "" means reasoning_content must stay absent
+	}{
+		{
+			// The reported shape: assistant turn with tool_calls, reasoning under
+			// the Anthropic spelling, nothing else.
+			name:        "client reasoning alias is translated",
+			request:     `{"model":"deepseek-flash","messages":[{"role":"user","content":"查一下"},{"role":"assistant","content":"","reasoning":"查重结果：重复","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"继续"}]}`,
+			wantStatus:  http.StatusOK,
+			wantContent: "查重结果：重复",
+		},
+		{
+			name:        "client reasoning_content is preserved",
+			request:     `{"model":"deepseek-flash","messages":[{"role":"user","content":"查一下"},{"role":"assistant","content":"","reasoning_content":"客户端自带的理由","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"继续"}]}`,
+			wantStatus:  http.StatusOK,
+			wantContent: "客户端自带的理由",
+		},
+		{
+			// Nothing to translate and no cached turn: the upstream rule must
+			// still bite, otherwise the fixture is rubber-stamping every request
+			// and the two cases above prove nothing.
+			name:       "no reasoning anywhere still fails upstream",
+			request:    `{"model":"deepseek-flash","messages":[{"role":"user","content":"查一下"},{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"user","content":"继续"}]}`,
+			wantStatus: http.StatusBadRequest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			received := make(chan []byte, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, readErr := io.ReadAll(r.Body)
+				if readErr == nil {
+					received <- body
+				}
+				// Same rule as api.deepseek.com: every assistant turn that carries
+				// tool_calls must pass a non-blank reasoning_content back.
+				missing := false
+				var doc map[string]any
+				if common.Unmarshal(body, &doc) == nil {
+					for _, raw := range doc["messages"].([]any) {
+						msg, _ := raw.(map[string]any)
+						if msg["role"] != "assistant" {
+							continue
+						}
+						if _, hasTools := msg["tool_calls"]; !hasTools {
+							continue
+						}
+						text, _ := msg["reasoning_content"].(string)
+						if strings.TrimSpace(text) == "" {
+							missing = true
+						}
+					}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				if missing {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, `{"error":{"message":"The reasoning_content in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}`)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, successBody)
+			}))
+			t.Cleanup(upstream.Close)
+
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(tc.request))
+			c.Request.Header.Set("Content-Type", "application/json")
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "deepseek-flash")
+			common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelKey, "sk-test")
+			// Replay on: without it a non-official base URL strips
+			// reasoning_content instead of filling it.
+			common.SetContextKey(c, constant.ContextKeyChannelOtherSetting,
+				dto.ChannelOtherSettings{ReasoningReplay: service.ReasoningReplayModeChat})
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+			steps, records, apiErr := requestplugin.Ingress(c, types.RelayFormatOpenAI)
+			require.Nil(t, apiErr)
+			request, err := helper.GetAndValidateTextRequest(c, relayconstant.RelayModeChatCompletions)
+			require.NoError(t, err)
+			info := relaycommon.GenRelayInfoOpenAI(c, request)
+			info.SetRequestPluginIngress(steps, records)
+
+			apiErr = TextHelper(c, info)
+			if tc.wantStatus == http.StatusOK {
+				require.Nil(t, apiErr, "gateway must pass the translated turn through: %v", apiErr)
+				require.Equal(t, http.StatusOK, recorder.Code)
+			} else {
+				require.NotNil(t, apiErr)
+				require.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+			}
+
+			var forwarded []byte
+			select {
+			case forwarded = <-received:
+			default:
+				t.Fatal("upstream did not receive the chat request")
+			}
+			content := ojson.GetBytes(forwarded, "messages.1.reasoning_content")
+			if tc.wantContent == "" {
+				require.Equal(t, "", strings.TrimSpace(content.Str), "reasoning_content must stay absent: %s", forwarded)
+			} else {
+				require.Equal(t, tc.wantContent, content.Str, string(forwarded))
+			}
+		})
+	}
+}
